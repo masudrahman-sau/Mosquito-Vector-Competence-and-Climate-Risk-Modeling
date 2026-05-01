@@ -1,0 +1,1035 @@
+---
+title: "Mosquito Vector Competence and Climate Risk Modeling"
+author: "Md Masudur Rahman"
+date: "2026-04-04"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE,
+                      message = FALSE,
+                      warning = FALSE,
+                      fig.width = 8,
+                      fig.height = 5,
+                      fig.align = "center")
+```
+
+# Project Overview
+
+This project investigates how climatic variables — particularly temperature and 
+relative humidity — influence the **vector competence** of *Aedes aegypti* and 
+*Aedes albopictus* across multiple geographic regions. Using simulated 
+surveillance data, we build a series of statistical models culminating in a 
+spatial disease transmission risk map.
+
+**Species studied:**
+
+- *Aedes aegypti* — primary vector of dengue, Zika, and chikungunya
+- *Aedes albopictus* — secondary vector with broader geographic range
+
+**Analyses performed:**
+
+1. Exploratory Data Analysis (EDA)
+2. Climate–Competence Correlation Analysis
+3. Generalized Linear Models (GLM)
+4. Time-Series Analysis & Forecasting
+5. Logistic Regression & Risk Scoring
+6. Spatial Risk Mapping
+
+---
+
+# Setup
+
+## Load libraries
+
+```{r libraries}
+library(tidyverse)
+library(corrplot)
+library(forecast)
+library(pROC)
+library(ggmap)
+library(RColorBrewer)
+library(lubridate)
+library(knitr)
+library(kableExtra)
+summary(cars)
+```
+
+## Building the dataset
+```{r simulate-full-dataset}
+set.seed(42)
+
+# --- Study parameters ---
+regions <- c("Dhaka", "Chittagong", "Sylhet", "Rajshahi",
+             "Khulna", "Barisal", "Rangpur", "Mymensingh")
+species <- c("Aedes aegypti", "Aedes albopictus")
+dates   <- seq(as.Date("2020-01-01"), as.Date("2022-12-01"), by = "month")
+
+# --- Base grid: every region × species × date combination ---
+base_df <- expand.grid(
+  region  = regions,
+  species = species,
+  date    = dates,
+  stringsAsFactors = FALSE
+) %>%
+  mutate(
+    month = month(date),
+    year  = year(date),
+
+    # Temperature: seasonal sine wave + noise
+    temperature = 25 + 10 * sin((month - 3) * pi / 6) + rnorm(n(), 0, 1.5),
+
+    # Humidity: peaks in monsoon
+    humidity = 70 + 15 * sin((month - 5) * pi / 5) + rnorm(n(), 0, 5),
+
+    # Rainfall: high June–Sept, low otherwise
+    rainfall = pmax(
+      ifelse(month %in% 6:9,
+             rnorm(n(), 280, 60),
+             rnorm(n(), 40,  20)), 0),
+
+    # Abundance: species-specific response to climate
+    abundance = pmax(round(
+      ifelse(species == "Aedes aegypti",
+             5 + 0.6 * temperature + 0.03 * rainfall + rnorm(n(), 0, 4),
+             3 + 0.4 * temperature + 0.04 * rainfall + rnorm(n(), 0, 3))
+    ), 0),
+
+    # Vector competence: plogis gives a 0–1 score
+    vector_competence = pmin(pmax(
+      ifelse(species == "Aedes aegypti",
+             plogis(-6 + 0.25 * temperature + 0.01  * humidity + rnorm(n(), 0, 0.3)),
+             plogis(-5 + 0.20 * temperature + 0.015 * humidity + rnorm(n(), 0, 0.3))
+      ), 0), 1)
+  )
+
+# --- Regional baseline risk ---
+region_risk <- tibble(
+  region        = regions,
+  baseline_risk = c(0.35, 0.30, 0.20, 0.25, 0.28, 0.22, 0.18, 0.24)
+)
+
+# --- Final dataset ---
+mosquito_df <- base_df %>%
+  left_join(region_risk, by = "region") %>%
+  mutate(
+    transmission_prob = pmin(baseline_risk + 0.3 * vector_competence + 0.005 * abundance, 1),
+    transmission      = rbinom(n(), size = 1, prob = transmission_prob)
+  ) %>%
+  select(date, year, month, region, species,
+         temperature, humidity, rainfall,
+         abundance, vector_competence,
+         transmission_prob, transmission) %>%
+  arrange(date, region, species)
+
+# --- Save ---
+write.csv(mosquito_df, "D:/Projects/R projects/mosquito_climate_risk/data/raw/raw.csv", row.names = FALSE)
+write.csv(mosquito_df, "D:/Projects/R projects/mosquito_climate_risk/data/processed/cleas.csv", row.names = FALSE)
+
+cat("Done! Rows:", nrow(mosquito_df), "| Columns:", ncol(mosquito_df), "\n")
+```
+
+## Preview the dataset
+```{r preview-data}
+mosquito_df %>%
+  head(10) %>%
+  kable(digits = 3, caption = "First 10 rows of simulated dataset") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE, font_size = 13)
+```
+
+## Dataset summary
+```{r data-summary}
+summary(mosquito_df %>%
+          select(temperature, humidity, rainfall,
+                 abundance, vector_competence, transmission))
+```
+
+# Exploratory Data Analysis
+
+In this section we visually explore the distribution of all key variables, seasonal patterns, species differences, and inter-variable relationships.
+
+## Distribution of climate variables
+
+
+```{r climate-distribution}
+#Reshape climate variables to long format for easy faceting
+
+climate_long <- mosquito_df %>% 
+  select(temperature, humidity, rainfall) %>% 
+  pivot_longer(cols = everything(),
+               names_to = "variable",
+               values_to = "value") %>% 
+  mutate(variable = recode(variable,
+                           "temperature" = "Temperature (C)",
+                           "humidity" = "Relative Humidity (%)",
+                           "rainfall" = "Rainfall (mm)"))
+
+climate_long %>% 
+  head(10)
+```
+
+
+```{r climate-distribution plot}
+ggplot(climate_long, aes(x = value, fill = variable)) +
+  geom_histogram(bins = 30, color = "white", alpha = 0.25)+
+  facet_wrap(~variable, scales = "free", ncol = 3) +
+  scale_fill_brewer(palette = "Set2") +
+  labs(title = "Distribution of climate variables",
+       subtitle = "All regions and months combined (2020-2022)",
+       x = NULL, y = "Count") +
+  theme_minimal(base_size = 13)+
+  theme(legend.position = "none",
+        strip.text = element_text(face = "bold"))
+ggsave("output/figures/01_Climate_distribution.png", width = 10, height = 4, dpi = 150)
+
+```
+
+
+## Seasonal patterns of temperature and mosquito abundance
+
+```{r seasonal-patterns}
+
+#Monthly averages across all regions and species
+
+seasonal_df <- mosquito_df %>% 
+  group_by(month, species) %>% 
+  summarise(
+    mean_temp = mean(temperature),
+    mean_abundance = mean(abundance),
+    .groups = "drop"
+  ) %>% 
+  mutate(month_label = month.abb[month])  #Jan, Feb,.....
+
+seasonal_df %>% head(10)
+
+```
+
+
+```{r abundance trend}
+
+# Fix month order on x-axis
+
+seasonal_df$month_label <- factor(seasonal_df$month_label, levels = month.abb)
+
+seasonal_df %>% head(10)
+
+# Plot temperature trend
+
+temp_trend <- ggplot(seasonal_df, aes(x = month_label, y = mean_temp,
+                                      group = species, colour = species))+
+  geom_line(linewidth = 1.2)+
+  geom_point(size = 2.5)+
+  scale_color_manual(values = c("Aedes aegypti" = "red", 
+                                "Aedes albopictus" = "blue"))+
+  labs(title = "Monthly mean temperature",
+       x = NULL, y = "Temperature (c)", color = "Species") +
+  theme_minimal(base_size = 12)+
+  theme(legend.positon = "bottom")
+
+temp_trend
+
+# Plot abundance trend
+
+abundance_trend <- ggplot(seasonal_df, aes(x = month_label, y = mean_abundance,
+                                           group = species, color = species))+
+  geom_line(linewidth = 1.2)+
+  geom_point(size = 2.5)+
+  scale_color_manual(values = c ("Aedes aegypti" = "#E76F51",
+                                 "Aedes albopictus" = "#2A9D8F"))+
+  labs(title = "Monthly mean mosquito abundance",
+       x = NULL, y = "Trap count per night", color = "Species") +
+  theme_minimal(base_size = 12)+
+  theme(legend.position = "right")
+
+abundance_trend
+
+# Print side by side using patchwork style gridExtra
+
+library(gridExtra)
+grid.arrange(temp_trend, abundance_trend, nrow=2)
+
+ggsave("output/figures/02_seasonal_patterns.png",
+       plot = arrangeGrob(temp_trend, abundance_trend, ncol = 2),
+       width = 12, height = 5, dpi = 150)
+
+
+```
+
+## Vector competence by species and region
+```{r competence-boxplot}
+
+competence_boxplot <- ggplot(mosquito_df, aes(x = reorder (region, vector_competence, median),
+                                              y = vector_competence,
+                                              fill = species))+
+  geom_boxplot(alpha = 0.75, outlier.size = 0.8) +
+  scale_fill_manual(values = c("Aedes aegypti" = "#E76f51",
+                               "Aedes albopictus" = "#2a9d8f")) +
+  coord_flip()+
+  labs(
+    title = "Vector competence score by region and species",
+    subtitle = "Ordered by median competence score",
+    x = NULL, y = "Vector competence (0-1)", fill = "Species"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "right")
+
+ggsave("output/figures/03_competence_boxplot.png",
+       width = 9, height = 6, dpi = 150)
+competence_boxplot
+
+```
+
+## Transmission events by region
+
+```{r transmission-barplot}
+
+transmission_summary <- mosquito_df %>% 
+  group_by(region, species) %>% 
+  summarise(
+    total_month = n(),
+    transmission_events = sum(transmission),
+    transmission_rate = mean(transmission),
+    .groups = "drop"
+  )
+
+transmission_bar <- transmission_summary %>% 
+  ggplot(aes(x = reorder(region, transmission_rate),
+             y = transmission_rate,
+             fill = species))+
+  geom_col(position = "dodge", alpha = 0.85) +
+  scale_fill_manual(values = c("Aedes aegypti" = "#e76f51",
+                               "Aedes albopictus" = "#2a9d8f")) +
+  scale_y_continuous(labels = scales::percent_format())+
+  coord_flip()+
+  labs(
+    title = "Transmission event rate by region and species",
+    subtitle = "Proportion of months with a recorded transmission event",
+    x = NULL, y = "Transmission rate (%)", fill = "Species"
+  )+
+  theme_minimal(base_size = 13)+
+  theme(legend.position = "right")
+
+transmission_bar
+
+ggsave("output/figures/04_transmission_barplot.png", width = 9, height = 6, dpi = 150)
+
+```
+
+
+## Correlation Matrix
+
+```{r correlation matrix}
+
+# Select only numerical variables
+
+cor_data <- mosquito_df %>% 
+  select(temperature, humidity, rainfall, abundance, vector_competence, transmission_prob)
+
+
+# compute correlation matrix
+
+cor_matrix <- cor(cor_data, use = "complete.obs", method = "pearson")
+
+
+# Rename for clean labels
+
+colnames(cor_matrix) <- rownames(cor_matrix) <- c("Temp", "Humidity", "Rainfall",
+                                                  "Abundance", "Vector com.", "Trans. prob.")
+
+#Plot
+
+corrplot(cor_matrix,
+         method = "color",
+         type = "upper",
+         addCoef.col = "black",
+         t1.col = "black",
+         t1.srt = 45,
+         col = colorRampPalette(c("#2a9d8f", "white", "#e76f51"))(200),
+         title = "Pearson correlation matrix",
+         mar = c(0,0,2,0),
+         number.cex = 0.8)
+
+png("output/figures/05_correlation_matrix.png",
+    width = 700, height = 600, res = 120)
+
+corrplot(cor_matrix,
+         method = "color",
+         type = "upper",
+         addCoef.col = "black",
+         t1.col = "black",
+         t1.srt = 45,
+         col = colorRampPalette(c("#2a9d8f", "white", "#e76f51"))(200),
+         title = "Pearson correlation matrix",
+         mar = c(0,0,2,0),
+         number.cex = 0.8)
+
+dev.off()
+```
+
+
+## Summary statistics table
+
+```{r summary table}
+
+summary_table <- mosquito_df %>% 
+  group_by(species) %>% 
+  summarise(
+    Mean_Temp = round(mean(temperature), 1),
+    Mean_Humidity = round(mean(humidity), 1),
+    Mean_Rainfall = round(mean(rainfall), 1),
+    Mean_Abundance = round(mean(abundance), 1),
+    Mean_Competence = round(mean(vector_competence), 3),
+    Trans_Rate = scales::percent(mean(transmission), accuracy = 0.1)
+  ) %>% 
+  rename(Species = species) %>% 
+  kable(caption = "Summary statistics by species") %>% 
+  kable_styling(bootstrap_options = c("striped", "hover"),
+                full_width = FALSE, font_size = 13)
+
+
+summary_table
+
+```
+
+
+# Climate Correlation Analysis
+
+We now formally test how temperature, humidity, and rainfall relate to vector competence and mosquito abundance using statistical correlation tests and regression smoothing.
+
+## Temperature vs vector competence
+
+The most critical relationship in this study. We test it separately for each species using Pearson Correlation.
+
+```{r temp vs competence}
+
+# --- Statistical Test----
+
+cor_test_aegypti <- mosquito_df %>% 
+  filter(species == "Aedes aegypti") %>% 
+  {cor.test(.$temperature, .$vector_competence, method = "pearson")}
+
+cor_test_aegypti
+
+cor_test_albopictus <- mosquito_df %>% 
+  filter(species == "Aedes albopictus") %>% 
+  {cor.test(.$temperature, .$vector_competence, method = "pearson")}
+
+cor_test_albopictus
+
+# Print results
+
+cat("==Aedes aegypti==\n")
+cat("r=", round(cor_test_aegypti$estimate, 3),
+    "| p-value=", format(cor_test_aegypti$p.value, scientific = TRUE), "\n\n")
+
+cat("==Aedes albopictus==\n")
+cat("r=", round(cor_test_albopictus$estimate, 3),
+    "| p-value=", format(cor_test_albopictus$p.value, scientific = TRUE), "\n")
+```
+
+```{r temp competence plot}
+# Build annotation labels from test results
+
+annotations <- data.frame(
+  species = c("Aedes aegypti", "Aedes albopictus"),
+  label = c(
+    paste0("r=", round(cor_test_aegypti$estimate,3),
+           "\np < 0.001"),
+    paste0("r=", round(cor_test_albopictus$estimate,3),
+           "\np < 0.001")
+  ),
+  x = c(15,15), # x position of annotation
+  y = c (0.92, 0.92) # y position of annotation
+)
+annotations
+
+temp_competence_plot <- ggplot(mosquito_df,
+                               aes(x = temperature, y = vector_competence, color = species))+
+  geom_point(alpha = 0.15, size = 0.9)+
+  geom_smooth(method = "loess", se = TRUE, linewidth = 1.3) +
+  geom_text(data = annotations,
+            aes(x =x, y = y, label = label),
+            inherit.aes = FALSE,
+            size = 3.5, hjust = 0, color = "black") +
+  facet_wrap(~species) +
+  scale_color_manual(values = c("Aedes aegypti" = "#e76f51",
+                     "Aedes albopictus" = "#2a9d8f"))+
+labs(
+  title = "Temperature vs vector competence",
+  subtitle = "LOESS smoothing with 95% confidence interval",
+  x = "Temperature (C)", y = "Vector competence (0-1)"
+)+
+  theme_minimal(base_size = 12)+
+  theme(legend.position = "none",
+        strip.text = element_text(face = "bold.italic"))
+
+temp_competence_plot
+
+ggsave("output/figures/06_temp_vs_competence.png",
+       width = 10, height = 5, dpi = 150)
+```
+  
+
+## Humidity vs vector competence
+
+
+
+```{r humidity vs competence}
+
+# --- Statistical Test----
+
+cor_hum_aegypti <- mosquito_df %>% 
+  filter(species == "Aedes aegypti") %>% 
+  {cor.test(.$humidity, .$vector_competence, method = "pearson")}
+
+cor_hum_aegypti
+
+cor_hum_albopictus <- mosquito_df %>% 
+  filter(species == "Aedes albopictus") %>% 
+  {cor.test(.$temperature, .$vector_competence, method = "pearson")}
+
+cor_hum_albopictus
+
+# Print results
+
+cat("==Aedes aegypti==\n")
+cat("r=", round(cor_hum_aegypti$estimate, 3),
+    "| p-value=", format(cor_hum_aegypti$p.value, scientific = TRUE), "\n\n")
+
+cat("==Aedes albopictus==\n")
+cat("r=", round(cor_hum_albopictus$estimate, 3),
+    "| p-value=", format(cor_hum_albopictus$p.value, scientific = TRUE), "\n")
+```
+
+```{r humiditu competence plot}
+# Build annotation labels from test results
+
+annotations_hum <- data.frame(
+  species = c("Aedes aegypti", "Aedes albopictus"),
+  label = c(
+    paste0("r=", round(cor_hum_aegypti$estimate,3),
+           "\np < 0.001"),
+    paste0("r=", round(cor_hum_albopictus$estimate,3),
+           "\np < 0.001")
+  ),
+  x = c(15,15), # x position of annotation
+  y = c (0.92, 0.92) # y position of annotation
+)
+annotations_hum
+
+hum_competence_plot <- ggplot(mosquito_df,
+                               aes(x = humidity, y = vector_competence, color = species))+
+  geom_point(alpha = 0.15, size = 0.9)+
+  geom_smooth(method = "loess", se = TRUE, linewidth = 1.3) +
+  geom_text(data = annotations_hum,
+            aes(x =x, y = y, label = label),
+            inherit.aes = FALSE,
+            size = 3.5, hjust = 0, color = "black") +
+  facet_wrap(~species) +
+  scale_color_manual(values = c("Aedes aegypti" = "#e76f51",
+                     "Aedes albopictus" = "#2a9d8f")) +
+labs(
+  title = "Humidity vs vector competence",
+  subtitle = "LOESS smoothing with 95% confidence interval",
+  x = "Humidity (%)", y = "Vector competence (0-1)"
+)+
+  theme_minimal(base_size = 12)+
+  theme(legend.position = "none",
+        strip.text = element_text(face = "bold.italic"))
+
+hum_competence_plot
+
+ggsave("output/figures/07_hum_vs_competence.png",
+       width = 10, height = 5, dpi = 150)
+```
+
+
+
+## Rainfall vs mosqito abundance
+
+Rainfall creates breeding sites, so we expect a positive relationship with abundance, especially during the monsoon season.
+
+```{r rainfall vs abundance}
+#---- Statistical Test ----
+
+cor_rain_aeg <- mosquito_df %>% 
+  filter(species == "Aedes aegypti") %>% 
+  {cor.test(.$rainfall, .$abundance, method = "pearson")}
+
+
+cor_rain_albo <- mosquito_df %>% 
+  filter(species == "Aedes albopictus") %>% 
+  {cor.test(.$rainfall, .$abundance, method = "pearson")}
+
+cat("== Aedes aegypti | Rainfall vs Abundance ==\n")
+cat("r=", round(cor_rain_aeg$estimate,3),
+    "| p =", format(cor_rain_aeg$p.value, scientific = TRUE), "\n\n")
+cat("== Aedes albopictus | Rainfall vs Abundance ==\n")
+cat("r=", round(cor_rain_albo$estimate,3),
+    "| p =", format(cor_rain_albo$p.value, scientific = TRUE), "\n\n")
+
+
+# Highlight monsoon months
+
+monsoon_months <- mosquito_df %>% 
+  ggplot(aes(x = rainfall, y = abundance, color = species))+
+  geom_point(aes(shape = ifelse(month %in% 6:9, "Monsoon", "Dry season")),
+             alpha = 0.25, size = 1.2)+
+  geom_smooth(method = "lm", se = TRUE, linewidth = 1.3)+
+  facet_wrap(~species)+
+  scale_color_manual(values = c("Aedes aegypti" = "darkblue",
+                                "Aedes albopictus" = "darkred"))+
+  scale_shape_manual(values = c("Monsoon" = 17, "Dry season" = 16))+
+  labs(
+    title= "Rainfall vs mosquito abundance",
+    subtitle = "Triangles = monsoon months (June-September)",
+    x = "Rainfall (mm)", y = "Trap count per night",
+    shape = "Season"
+  )+
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "bottom",
+        strip.text = element_text(face = "bold.italic"))
+
+monsoon_months
+
+ggsave("output/figures/08_rainfall_vs_abundance.png",
+       width = 10, height = 5, dpi = 150)
+```
+
+
+## Full correlation summary table
+
+```{r correlation summary table}
+
+# Build a tidy summary of all correlation tests
+temp_aeg = cor.test(
+    filter(mosquito_df, species == "Aedes aegypti")$temperature,
+    filter(mosquito_df, species == "Aedes aegypti")$vector_competence)
+  
+temp_alb = cor.test(
+    filter(mosquito_df, species == "Aedes albopictus")$temperature,
+    filter(mosquito_df, species == "Aedes albopictus")$vector_competence) 
+
+hum_aeg = cor.test(
+    filter(mosquito_df, species == "Aedes aegypti")$humidity,
+    filter(mosquito_df, species == "Aedes aegypti")$vector_competence)
+  
+hum_alb = cor.test(
+    filter(mosquito_df, species == "Aedes albopictus")$humidity,
+    filter(mosquito_df, species == "Aedes albopictus")$vector_competence) 
+  
+rain_aeg = cor.test(
+    filter(mosquito_df, species == "Aedes aegypti")$rainfall,
+    filter(mosquito_df, species == "Aedes aegypti")$abundance)
+
+rain_alb = cor.test(
+    filter(mosquito_df, species == "Aedes albopictus")$rainfall,
+    filter(mosquito_df, species == "Aedes albopictus")$abundance) 
+
+Relationship <- c(
+  "Temperature x Vector competence",
+  "Temperature x Vector competence",
+  "Humidity x Vector competence",
+  "Humidity x Vector competence",
+  "Rainfall x Abundance",
+  "Rainfall x Abundance"
+)
+
+Species <- c(
+  "Ae. aegypti",
+  "Ae. albopictus",
+  "Ae. aegypti",
+  "Ae. albopictus",
+  "Ae. aegypti",
+  "Ae. albopictus"
+)
+
+r_vals <- round(c(
+  temp_aeg$estimate,
+  temp_alb$estimate,
+  hum_aeg$estimate,
+  hum_alb$estimate,
+  rain_aeg$estimate,
+  rain_alb$estimate
+), 3)
+
+p_vals <- c(
+  temp_aeg$p.value,
+  temp_alb$p.value,
+  hum_aeg$p.value,
+  hum_alb$p.value,
+  rain_aeg$p.value,
+  rain_alb$p.value
+)
+
+p_fmt <- format(p_vals, scientific = TRUE, digits = 2)
+
+sig <- rep("ns", 6)
+sig[p_vals < 0.05]  <- "*"
+sig[p_vals < 0.01]  <- "**"
+sig[p_vals < 0.001] <- "***"
+
+cor_summary <- data.frame(
+  Relationship = Relationship,
+  Species      = Species,
+  r            = r_vals,
+  p_value      = p_fmt,
+  Significance = sig,
+  stringsAsFactors = FALSE
+)
+
+kable(cor_summary, caption = "Summary of Pearson correlation tests") %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover"),
+    full_width = FALSE,
+    font_size  = 13
+  ) %>%
+  column_spec(3, bold = TRUE) %>%
+  column_spec(5, color = ifelse(cor_summary$Significance == "***",
+                                "darkgreen", "gray40"))
+```
+
+
+# Generalized Linear Models (GLM)
+
+We model vector competence as a function of climate variables using Generalized Linear Models. Since vector competence is a proportion bounded between 0 and 1, we use a Gaussian GLM with long link for interpret ability, and compare multiple model structures using AIC.
+
+## Prepare modelling data 
+
+```{r glm-data-prep}
+
+# Split by species for separate models
+
+df_aeg <- mosquito_df %>% 
+  filter(species == "Aedes aegypti") %>% 
+  select(vector_competence, temperature, humidity, rainfall, abundance, region)
+
+df_alb <- mosquito_df %>% 
+  filter(species == "Aedes albopictus") %>% 
+  select(vector_competence, temperature, humidity, rainfall, abundance, region)
+
+cat("Ae. aegypti rows  :", nrow(df_aeg), "\n")
+cat("Ae. albopictus rows  :", nrow(df_alb), "\n")
+
+```
+
+## Build candidate models - Aedes aegypti
+
+we test four candidate models of increasing complexity and select the best using AIC (lower AIC = better fit)
+
+```{r glm-aegypti-models}
+# Model 1: temperature only
+
+m1_aeg <- glm(vector_competence ~ temperature,
+              data = df_aeg, family = gaussian(link = "identity"))
+
+# Model 2: temperature + humidity
+
+m2_aeg <- glm(vector_competence ~ temperature + humidity,
+              data = df_aeg, family = gaussian(link = "identity"))
+
+# Model 3: temperature + humidity + rainfall
+
+m3_aeg <- glm(vector_competence ~ temperature + humidity + rainfall,
+              data = df_aeg, family = gaussian(link = "identity"))
+
+# Model 4: Full model
+
+m4_aeg <- glm(vector_competence ~ temperature + humidity + rainfall + abundance,
+              data = df_aeg, family = gaussian(link = "identity"))
+
+
+# AIC comparison table
+
+aic_aeg <- data.frame(
+  Model = c(
+    "M1: Temperature only",
+    "M2: Temp + Humidity",
+    "M1: Temp + Humidity + Rainfall",
+    "M1: Full model"
+  ),
+  AIC = round(c(AIC(m1_aeg), AIC(m2_aeg),
+                AIC(m3_aeg), AIC(m4_aeg)),2),
+  Predictors = c(1,2,3,4)
+)
+
+# Mark best model
+
+aic_aeg$Best <- ifelse(aic_aeg$AIC == min (aic_aeg$AIC), "YES", "")
+
+kable(aic_aeg, caption = "AIC comparison - Aedes aegypti models") %>% 
+  kable_styling(bootstrap_options = c("striped", "hover"),
+                full_width = FALSE, font_size = 12) %>% 
+  row_spec(which(aic_aeg$Best=="YES"), bold = TRUE, color = "darkgreen")
+```
+
+
+## Build candidate models - Aedes albopictus
+
+
+```{r glm-alb-models}
+# Model 1: temperature only
+
+m1_alb <- glm(vector_competence ~ temperature,
+              data = df_alb, family = gaussian(link = "identity"))
+
+# Model 2: temperature + humidity
+
+m2_alb <- glm(vector_competence ~ temperature + humidity,
+              data = df_alb, family = gaussian(link = "identity"))
+
+# Model 3: temperature + humidity + rainfall
+
+m3_alb <- glm(vector_competence ~ temperature + humidity + rainfall,
+              data = df_alb, family = gaussian(link = "identity"))
+
+# Model 4: Full model
+
+m4_alb <- glm(vector_competence ~ temperature + humidity + rainfall + abundance,
+              data = df_alb, family = gaussian(link = "identity"))
+
+
+# AIC comparison table
+
+aic_alb <- data.frame(
+  Model = c(
+    "M1: Temperature only",
+    "M2: Temp + Humidity",
+    "M1: Temp + Humidity + Rainfall",
+    "M1: Full model"
+  ),
+  AIC = round(c(AIC(m1_alb), AIC(m2_alb),
+                AIC(m3_alb), AIC(m4_alb)),2),
+  Predictors = c(1,2,3,4)
+)
+
+# Mark best model
+
+aic_alb$Best <- ifelse(aic_alb$AIC == min (aic_alb$AIC), "YES", "")
+
+kable(aic_alb, caption = "AIC comparison - Aedes albopictus models") %>% 
+  kable_styling(bootstrap_options = c("striped", "hover"),
+                full_width = FALSE, font_size = 12) %>% 
+  row_spec(which(aic_alb$Best=="YES"), bold = TRUE, color = "darkgreen")
+```
+
+
+## Best model summary - Aedes aegypti
+
+```{r glm-aegypti-summary}
+
+# Show full summary of best model 
+
+summary(m4_aeg)
+```
+
+```{r glm-albopictus-summary}
+
+# Show full summary of best model 
+
+summary(m4_alb)
+```
+
+## Coefficient plot
+
+Visualize which predictors matter most and their direction of effect
+
+
+```{r coefficient-plot}
+# Extract coefficents from both best models
+
+extract_coefs <- function(model, species_name){
+  coef_df <- as.data.frame(summary(model)$coefficients)
+  coef_df$term <- rownames(coef_df)
+  coef_df$species <- species_name
+  coef_df <- coef_df[coef_df$term != "(Intercept)",]
+  colnames(coef_df)[1:4] <- c("estimate", "std_error", "t_value", "p_value")
+  rownames(coef_df)<-NULL
+  return(coef_df)
+}
+
+
+coef_aeg <- extract_coefs(m4_aeg, "Aedes aegypti")
+coef_alb <- extract_coefs(m4_alb, "Aedes albopictus")
+
+coef_all <- rbind(coef_aeg, coef_alb)
+
+coef_aeg
+coef_alb
+
+coef_all
+
+
+# Clean predictor names for display
+coef_all$term <- recode(coef_all$term,
+  "temperature" = "Temperature",
+  "humidity"    = "Humidity",
+  "rainfall"    = "Rainfall",
+  "abundance"   = "Abundance"
+)
+
+# Significance flag
+coef_all$significant <- ifelse(coef_all$p_value < 0.05, "Yes", "No")
+
+ggplot(coef_all,
+       aes(x = reorder(term, estimate),
+           y = estimate,
+           color = species,
+           shape = significant)) +
+  geom_hline(yintercept = 0, linetype = "dashed",
+             color = "gray50", linewidth = 0.8) +
+  geom_errorbar(aes(ymin = estimate - 1.96 * std_error,
+                    ymax = estimate + 1.96 * std_error),
+                width = 0.15, linewidth = 0.8) +
+  geom_point(size = 4) +
+  facet_wrap(~ species) +
+  scale_color_manual(values = c("Aedes aegypti"    = "#E76F51",
+                                 "Aedes albopictus" = "#2A9D8F")) +
+  scale_shape_manual(values = c("Yes" = 16, "No" = 4)) +
+  coord_flip() +
+  labs(
+    title    = "GLM coefficient plot — best model (M4)",
+    subtitle = "Error bars = 95% confidence intervals | X = non-significant",
+    x = NULL, y = "Coefficient estimate",
+    color = "Species", shape = "Significant (p < 0.05)"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "bottom",
+        strip.text = element_text(face = "bold.italic"))
+
+ggsave("output/figures/09_coefficient_plot.png",
+       width = 10, height = 5, dpi = 150)
+
+```
+
+
+
+
+
+
+
+
+
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
